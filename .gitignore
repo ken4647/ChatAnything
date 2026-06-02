@@ -1,1 +1,28 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# ===== Virtual Environment =====
+venv/
+.venv/
+env/
+.env
+
+# ===== Runtime Data (contains API keys, conversations) =====
 config/server_config.json
+config/conversations.json
+
+# ===== OS & Editor =====
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# ===== Logs =====
+*.log

@@ -14,6 +14,10 @@ AI Chat Server
 import json
 import os
 import sys
+import urllib.request
+import urllib.error
+import requests
+from flask import Response, stream_with_context
 from pathlib import Path
 
 from flask import Flask, request, jsonify, send_from_directory
@@ -21,6 +25,27 @@ from flask import Flask, request, jsonify, send_from_directory
 app = Flask(__name__, static_folder='src')
 
 CONFIG_FILE = Path(__file__).parent / 'config' / 'server_config.json'
+CONVERSATIONS_FILE = Path(__file__).parent / 'config' / 'conversations.json'
+
+# ============================================================
+#  Helpers
+# ============================================================
+
+def _load_conversations():
+    if CONVERSATIONS_FILE.exists():
+        try:
+            with open(CONVERSATIONS_FILE, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except (json.JSONDecodeError, OSError):
+            return []
+    return []
+
+
+def _save_conversations(conversations):
+    CONVERSATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(CONVERSATIONS_FILE, 'w', encoding='utf-8') as f:
+        json.dump(conversations, f, ensure_ascii=False, indent=2)
+
 
 # ============================================================
 #  Static Files
@@ -133,6 +158,128 @@ def status():
         "models": model_count,
         "version": "1.0.0"
     })
+
+
+@app.route('/api/conversations', methods=['GET'])
+def get_conversations():
+    try:
+        conversations = _load_conversations()
+        return jsonify(conversations)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/conversations', methods=['POST'])
+def save_conversations():
+    try:
+        conversations = request.get_json(force=True)
+        if not isinstance(conversations, list):
+            return jsonify({"error": "无效的会话数据"}), 400
+        _save_conversations(conversations)
+        return jsonify({"status": "ok", "saved": len(conversations)})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/conversations/<conv_id>', methods=['DELETE'])
+def delete_conversation(conv_id):
+    try:
+        conversations = _load_conversations()
+        filtered = [conv for conv in conversations if str(conv.get('id')) != str(conv_id)]
+        if len(filtered) == len(conversations):
+            return jsonify({"error": "会话不存在"}), 404
+        _save_conversations(filtered)
+        return jsonify({"status": "ok"})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/chat', methods=['POST'])
+def proxy_chat():
+    try:
+        data = request.get_json(force=True)
+        if not data or not isinstance(data, dict):
+            return jsonify({"error": "无效的请求体"}), 400
+
+        config = _load_config()
+        provider_index = int(data.get('providerIndex', config.get('defaultProvider', 0) or 0))
+        providers = config.get('providers', [])
+        if provider_index < 0 or provider_index >= len(providers):
+            provider_index = config.get('defaultProvider', 0) or 0
+        if provider_index < 0 or provider_index >= len(providers):
+            return jsonify({"error": "未配置有效的 API 提供商"}), 400
+
+        provider = providers[provider_index]
+        api_url = provider.get('apiUrl', '').rstrip('/')
+        api_key = provider.get('apiKey', '')
+        model = data.get('model') or provider.get('models', [])[0]
+        messages = data.get('messages')
+        temperature = data.get('temperature', config.get('temperature', 0.7))
+        max_tokens = data.get('maxTokens', config.get('maxTokens', 2048))
+
+        if not api_url or not api_key or not model or not isinstance(messages, list):
+            return jsonify({"error": "提供商配置或请求参数不完整"}), 400
+
+        external_url = f"{api_url}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+
+        # Add thinking/reasoning parameter if enabled (supported by DeepSeek-R1, etc.)
+        if data.get('thinking'):
+            payload["thinking"] = {"type": "enabled"}
+
+        headers = {
+            'Content-Type': 'application/json',
+            'Authorization': f'Bearer {api_key}',
+        }
+
+        # Stream request to external API and proxy the streamed response
+        try:
+            resp = requests.post(external_url, json=payload, headers=headers, stream=True, timeout=120)
+        except requests.RequestException as e:
+            return jsonify({"error": str(e)}), 502
+
+        if resp.status_code >= 400:
+            # Read body for error details
+            try:
+                return jsonify(resp.json()), resp.status_code
+            except Exception:
+                return jsonify({"error": resp.text}), resp.status_code
+
+        # Determine content type to forward (prefer SSE/event-stream)
+        content_type = resp.headers.get('Content-Type', 'text/event-stream')
+
+        def generate():
+            try:
+                for chunk in resp.iter_content(chunk_size=1024):
+                    if chunk:
+                        yield chunk
+            except Exception as e:
+                # Yield a final error message in SSE format
+                try:
+                    yield ("data: {\"error\": \"%s\"}\n\n" % str(e)).encode('utf-8')
+                except Exception:
+                    pass
+
+        return Response(stream_with_context(generate()), content_type=content_type, headers={
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive'
+        })
+    except urllib.error.HTTPError as e:
+        try:
+            error_body = e.read().decode('utf-8', errors='ignore')
+            error_json = json.loads(error_body)
+            error_message = error_json.get('error') or error_json
+        except Exception:
+            error_message = str(e)
+        return jsonify({"error": error_message}), e.code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 # ============================================================
