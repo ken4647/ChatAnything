@@ -5,8 +5,6 @@ const THEME_KEY = 'ai_chat_theme';
 const state = {
     conversations: [],
     currentId: null,
-    isGenerating: false,
-    abortController: null,
     config: {
         providers: [],
         systemPrompt: '你是一个有用的AI助手，请用中文回答用户的问题。',
@@ -20,6 +18,7 @@ const state = {
     configSource: 'local',
     editingIndex: null,
     thinkingEnabled: localStorage.getItem('ai_chat_thinking') === 'true',
+    activeStreams: {},  // { convId: AbortController }
 };
 
 function getCurrentTheme() {
@@ -753,7 +752,7 @@ function renderHistory() {
     const container = document.getElementById('chatHistory');
     container.innerHTML = state.conversations.map(c => `
         <div class="chat-history-item ${c.id === state.currentId ? 'active' : ''}" onclick="switchConversation('${c.id}')">
-            💬 <span>${escapeHtml(c.title)}</span>
+            💬 <span class="history-title">${escapeHtml(c.title)}</span>
             <button class="delete-btn" onclick="deleteConversation('${c.id}', event)" title="删除对话">✕</button>
         </div>
     `).join('');
@@ -800,8 +799,10 @@ function renderMessages() {
         const isRaw = msg._showRaw;
         const hasReasoning = msg.reasoning && msg.reasoning.trim();
         const showReasoningBlock = hasReasoning || (msg.role === 'assistant' && state.thinkingEnabled);
+        // 思考模式下初始展开推理块，让用户第一时间感知到模型在思考
+        const reasoningOpen = hasReasoning || state.thinkingEnabled;
         const reasoningHtml = showReasoningBlock ? `
-            <details class="reasoning-block" ${hasReasoning ? 'open' : ''}>
+            <details class="reasoning-block" ${reasoningOpen ? 'open' : ''}>
                 <summary class="reasoning-summary">🧠 思考过程 <span class="reasoning-hint">（点击展开/收起）</span></summary>
                 <div class="reasoning-body">${escapeHtml(msg.reasoning || '')}</div>
             </details>
@@ -887,6 +888,11 @@ async function deleteMessageAt(index) {
 
 function scrollToBottom() {
     const container = document.getElementById('messagesContainer');
+    if (!container) return;
+    // 只有在用户已接近底部时才自动滚动
+    const threshold = 120;
+    const isNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < threshold;
+    if (!isNearBottom) return;
     setTimeout(() => {
         container.scrollTop = container.scrollHeight;
     }, 20);
@@ -922,6 +928,12 @@ async function sendMessage() {
         conv = getCurrentConversation();
     }
 
+    // 不允许对同一对话重复发送
+    if (state.activeStreams[conv.id]) {
+        showToast('该对话正在生成中...', 'error');
+        return;
+    }
+
     conv.messages.push({ role: 'user', content: text });
     await saveConversations();
     renderMessages();
@@ -929,15 +941,15 @@ async function sendMessage() {
 
     showTypingIndicator();
 
-    state.isGenerating = true;
-    state.abortController = new AbortController();
-    document.getElementById('btnSend').style.display = 'none';
-    document.getElementById('btnStop').style.display = 'flex';
+    const controller = new AbortController();
+    state.activeStreams[conv.id] = controller;
+    updateSendButton();
 
     try {
         await callAPI(conv, settings);
     } catch (err) {
         if (err.name === 'AbortError') {
+            // 用户主动停止，不做额外处理
         } else {
             removeTypingIndicator();
             const errorMsg = {
@@ -949,13 +961,19 @@ async function sendMessage() {
             renderMessages();
         }
     } finally {
-        state.isGenerating = false;
-        state.abortController = null;
-        document.getElementById('btnSend').style.display = 'flex';
-        document.getElementById('btnStop').style.display = 'none';
-        await updateConversationTitle(conv.id);
-        scrollToBottom();
+        delete state.activeStreams[conv.id];
+        updateSendButton();
+        if (conv.id === state.currentId) {
+            await updateConversationTitle(conv.id);
+            scrollToBottom();
+        }
     }
+}
+
+function updateSendButton() {
+    const currentActive = state.activeStreams[state.currentId];
+    document.getElementById('btnSend').style.display = currentActive ? 'none' : 'flex';
+    document.getElementById('btnStop').style.display = currentActive ? 'flex' : 'none';
 }
 
 function showTypingIndicator() {
@@ -983,8 +1001,11 @@ function removeTypingIndicator() {
 }
 
 function stopGeneration() {
-    if (state.abortController) {
-        state.abortController.abort();
+    const controller = state.activeStreams[state.currentId];
+    if (controller) {
+        controller.abort();
+        delete state.activeStreams[state.currentId];
+        updateSendButton();
     }
 }
 
@@ -1003,6 +1024,7 @@ async function callAPI(conv, settings) {
         messages.push({ role: msg.role, content: msg.content });
     }
 
+    const controller = state.activeStreams[conv.id];
     const response = await fetch('/api/chat', {
         method: 'POST',
         headers: {
@@ -1016,7 +1038,7 @@ async function callAPI(conv, settings) {
             maxTokens: settings.maxTokens || 2048,
             thinking: state.thinkingEnabled,
         }),
-        signal: state.abortController?.signal,
+        signal: controller?.signal,
     });
 
     if (!response.ok) {
@@ -1034,12 +1056,48 @@ async function callAPI(conv, settings) {
     const assistantMsg = { role: 'assistant', content: '', reasoning: '', rawContent: '' };
     conv.messages.push(assistantMsg);
     renderMessages();
+    scrollToBottom();
 
-    const container = document.getElementById('messagesInner');
-    const msgElements = container.querySelectorAll('.message.assistant');
-    const lastMsgEl = msgElements[msgElements.length - 1];
-    const contentEl = lastMsgEl?.querySelector('.msg-content');
-    const reasoningEl = lastMsgEl?.querySelector('.reasoning-body');
+    // 实时更新当前会话的 DOM
+    function updateDOM() {
+        if (conv.id !== state.currentId) {
+            // 用户已切走→数据在后台累积，等切回时 renderMessages() 自然会显示
+            return;
+        }
+        const container = document.getElementById('messagesInner');
+        if (!container) return;
+        const msgElements = container.querySelectorAll('.message.assistant');
+        const lastMsgEl = msgElements[msgElements.length - 1];
+        if (!lastMsgEl) {
+            // DOM 被外部操作替换了（如切换历史），走完整重绘
+            renderMessages();
+            scrollToBottom();
+            return;
+        }
+
+        const reasoningEl = lastMsgEl.querySelector('.reasoning-body');
+        const contentEl = lastMsgEl.querySelector('.msg-content');
+
+        // 更新推理内容
+        if (reasoningEl && assistantMsg.reasoning) {
+            if (!assistantMsg._reasoningExpanded) {
+                const detailsEl = reasoningEl.closest('details');
+                if (detailsEl) detailsEl.open = true;
+                assistantMsg._reasoningExpanded = true;
+            }
+            reasoningEl.textContent = assistantMsg.reasoning;
+        }
+
+        // 更新正文内容
+        if (contentEl && assistantMsg.content) {
+            contentEl.innerHTML = marked.parse(escapeHtml(assistantMsg.content));
+            contentEl.querySelectorAll('pre code').forEach(block => {
+                hljs.highlightElement(block);
+            });
+        }
+
+        scrollToBottom();
+    }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -1067,39 +1125,15 @@ async function callAPI(conv, settings) {
 
                 if (reasoningPiece) {
                     assistantMsg.reasoning += reasoningPiece;
-                    if (reasoningEl) {
-                        // 首次收到推理内容时自动展开 details
-                        if (!assistantMsg.reasoning.slice(0, -reasoningPiece.length)) {
-                            const detailsEl = reasoningEl.closest('details');
-                            if (detailsEl) detailsEl.open = true;
-                        }
-                        reasoningEl.textContent = assistantMsg.reasoning;
-                        scrollToBottom();
-                    } else {
-                        // 推理块尚未渲染（如模型主动返回 reasoning），重新渲染
-                        renderMessages();
-                        const newMsgEls = document.getElementById('messagesInner').querySelectorAll('.message.assistant');
-                        const newLastEl = newMsgEls[newMsgEls.length - 1];
-                        reasoningEl = newLastEl?.querySelector('.reasoning-body');
-                        contentEl = newLastEl?.querySelector('.msg-content');
-                        if (reasoningEl) {
-                            const detailsEl = reasoningEl.closest('details');
-                            if (detailsEl) detailsEl.open = true;
-                            reasoningEl.textContent = assistantMsg.reasoning;
-                        }
-                    }
                 }
-
                 const piece = contentPiece || fullContent || '';
                 if (piece) {
                     assistantMsg.content += piece;
-                    if (contentEl) {
-                        contentEl.innerHTML = marked.parse(escapeHtml(assistantMsg.content));
-                        contentEl.querySelectorAll('pre code').forEach(block => {
-                            hljs.highlightElement(block);
-                        });
-                    }
-                    scrollToBottom();
+                }
+
+                // 仅在用户正在查看此对话时更新 DOM
+                if (conv.id === state.currentId) {
+                    updateDOM();
                 }
             } catch (err) {
             }
@@ -1107,27 +1141,42 @@ async function callAPI(conv, settings) {
     }
 
     assistantMsg.rawContent = assistantMsg.content;
+    assistantMsg._reasoningExpanded = false;
     await saveConversations();
-    if (contentEl) {
-        contentEl.innerHTML = marked.parse(escapeHtml(assistantMsg.content));
-        contentEl.querySelectorAll('pre code').forEach(block => {
-            hljs.highlightElement(block);
-            const pre = block.parentElement;
-            if (!pre.querySelector('.copy-btn')) {
-                const btn = document.createElement('button');
-                btn.className = 'copy-btn';
-                btn.textContent = '📋 复制';
-                btn.onclick = () => {
-                    navigator.clipboard.writeText(block.textContent).then(() => {
-                        btn.textContent = '✅ 已复制';
-                        setTimeout(() => { btn.textContent = '📋 复制'; }, 2000);
-                    });
-                };
-                pre.appendChild(btn);
+
+    // 流结束后，如果用户正在查看此对话，执行最终渲染
+    if (conv.id === state.currentId) {
+        const container = document.getElementById('messagesInner');
+        const msgElements = container?.querySelectorAll('.message.assistant');
+        const lastMsgEl = msgElements?.[msgElements.length - 1];
+        if (lastMsgEl) {
+            const reasoningEl = lastMsgEl.querySelector('.reasoning-body');
+            const contentEl = lastMsgEl.querySelector('.msg-content');
+            if (reasoningEl && assistantMsg.reasoning) {
+                reasoningEl.textContent = assistantMsg.reasoning;
             }
-        });
+            if (contentEl) {
+                contentEl.innerHTML = marked.parse(escapeHtml(assistantMsg.content));
+                contentEl.querySelectorAll('pre code').forEach(block => {
+                    hljs.highlightElement(block);
+                    const pre = block.parentElement;
+                    if (!pre.querySelector('.copy-btn')) {
+                        const btn = document.createElement('button');
+                        btn.className = 'copy-btn';
+                        btn.textContent = '📋 复制';
+                        btn.onclick = () => {
+                            navigator.clipboard.writeText(block.textContent).then(() => {
+                                btn.textContent = '✅ 已复制';
+                                setTimeout(() => { btn.textContent = '📋 复制'; }, 2000);
+                            });
+                        };
+                        pre.appendChild(btn);
+                    }
+                });
+            }
+        }
+        scrollToBottom();
     }
-    scrollToBottom();
 }
 
 // ============================================================

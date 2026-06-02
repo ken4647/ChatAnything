@@ -13,16 +13,15 @@ AI Chat Server
 
 import json
 import os
-import sys
-import urllib.request
-import urllib.error
 import requests
-from flask import Response, stream_with_context
 from pathlib import Path
 
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, Response, stream_with_context
 
 app = Flask(__name__, static_folder='src')
+
+# Ensure JavaScript modules and ES modules get correct MIME type
+app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
 
 CONFIG_FILE = Path(__file__).parent / 'config' / 'server_config.json'
 CONVERSATIONS_FILE = Path(__file__).parent / 'config' / 'conversations.json'
@@ -45,20 +44,6 @@ def _save_conversations(conversations):
     CONVERSATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(CONVERSATIONS_FILE, 'w', encoding='utf-8') as f:
         json.dump(conversations, f, ensure_ascii=False, indent=2)
-
-
-# ============================================================
-#  Static Files
-# ============================================================
-
-@app.route('/')
-def index():
-    return send_from_directory('src', 'index.html')
-
-
-@app.route('/<path:filename>')
-def static_files(filename):
-    return send_from_directory('src', filename)
 
 
 # ============================================================
@@ -280,6 +265,20 @@ def proxy_chat():
         return jsonify({"error": error_message}), e.code
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+# ============================================================
+#  Static Files (must be after API routes to avoid shadowing)
+# ============================================================
+
+@app.route('/')
+def index():
+    return send_from_directory('src', 'index.html')
+
+
+@app.route('/<path:filename>')
+def static_files(filename):
+    return send_from_directory('src', filename)
 
 
 # ============================================================
